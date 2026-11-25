@@ -1,0 +1,157 @@
+# Started by Qivvera (workflow_dispatch only) for one VendorPay pull-request commit.
+#
+# On this runner it starts that exact commit of VendorPay with a throwaway database, runs Qivvera's
+# checks V1-V5 against it, then the VendorPay team's own tests (context only, never the verdict).
+# Progress and the final evidence go into one check run in THIS repository, which Qivvera reads
+# through the GitHub API. Nothing is written to vendorpay-app.
+#
+# Trust boundary: the job token is given only to steps that run this repository's code, and no
+# checkout keeps credentials. The commit under test still shares the machine with the checks, which
+# is acceptable for the reference PRs. Isolate it (container or separate job) before assessing
+# untrusted customer code.
+name: Qivvera PR assessment
+run-name: qivvera ${{ inputs.correlation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_sha:
+        description: VendorPay commit to assess (full 40-character SHA)
+        required: true
+      correlation_id:
+        description: Qivvera run id (8-64 letters, digits or dashes)
+        required: true
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  assess:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vendorpay
+          POSTGRES_PASSWORD: vendorpay
+          POSTGRES_DB: vendorpay
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vendorpay" --health-interval 5s --health-retries 10
+    env:
+      # Inputs reach scripts only through the environment, never pasted into a script.
+      APP_SHA: ${{ inputs.app_sha }}
+      QIVVERA_CORRELATION_ID: ${{ inputs.correlation_id }}
+      QIVVERA_STATE_FILE: ${{ github.workspace }}/qivvera-progress.json
+      APP_DIR: ${{ github.workspace }}/vendorpay-app
+      APP_LOG: ${{ github.workspace }}/vendorpay-app.log
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence
+      TEAM_RESULTS: ${{ github.workspace }}/team-results.json
+      DATABASE_URL: postgres://vendorpay:vendorpay@localhost:5432/vendorpay
+      BASE_URL: http://localhost:3000
+    steps:
+      - name: Check the inputs
+        run: |
+          [[ "$APP_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::app_sha must be a full 40-character commit SHA"; exit 1; }
+          [[ "$QIVVERA_CORRELATION_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "::error::correlation_id must be 8-64 letters, digits or dashes"; exit 1; }
+          echo "SHORT_SHA=${APP_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out VendorPay at the commit under assessment
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/vendorpay-app
+          ref: ${{ inputs.app_sha }}
+          path: vendorpay-app
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            vendorpay-app/package-lock.json
+
+      - name: Install the checks
+        run: npm ci
+
+      - name: Open the Qivvera check run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts open
+
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Report the stage (starting VendorPay)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts stage starting-app "Starting VendorPay at $SHORT_SHA"
+
+      # The commit under test: its scripts run without the job token.
+      - name: Start VendorPay at the commit under assessment
+        working-directory: vendorpay-app
+        run: |
+          npm ci
+          npm run build
+          npm run db:migrate
+          npm run db:seed
+          GIT_SHA="$SHORT_SHA" APP_ENV=qe PORT=3000 LOG_FILE="$APP_LOG" nohup node dist/server.js > "$GITHUB_WORKSPACE/vendorpay-stdout.log" 2>&1 &
+          for _ in $(seq 1 60); do curl -fs "$BASE_URL/health" > /dev/null && break; sleep 1; done
+          curl -fsS "$BASE_URL/version"
+
+      - name: Run Qivvera's checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A failing check is evidence, not a failed job; a missing evidence file fails the publish step.
+        run: |
+          EXPECTED_SHA="$SHORT_SHA" LOG_PATH="$APP_LOG" \
+            npx playwright test --reporter=list,./reporters/evidence-reporter.ts,./reporters/check-run-reporter.ts || true
+
+      - name: Report the stage (team tests)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts stage running-team-tests "Running the VendorPay team's own tests"
+
+      # The team's tests: they run without the job token, on freshly seeded data as in their own CI.
+      - name: Run the team's own tests (context only)
+        working-directory: vendorpay-app
+        run: |
+          npm run db:reset
+          PLAYWRIGHT_JSON_OUTPUT_NAME="$TEAM_RESULTS" npx playwright test --reporter=list,json || true
+
+      - name: Publish the evidence to Qivvera
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts finish "$EVIDENCE_DIR" "$TEAM_RESULTS"
+
+      - name: Report a failed assessment
+        if: failure() && env.QIVVERA_CHECK_RUN_ID != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts fail "The assessment could not complete. See the workflow log."
+
+      - name: Report a cancelled assessment
+        if: cancelled() && env.QIVVERA_CHECK_RUN_ID != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx tsx reporters/check-run-reporter.ts fail "The assessment was cancelled."
+
+      - name: Keep the logs for people
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qivvera-${{ inputs.correlation_id }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            evidence/
+            vendorpay-stdout.log
+            vendorpay-app.log
+            team-results.json
