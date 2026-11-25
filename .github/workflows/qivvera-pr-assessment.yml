@@ -86,8 +86,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: npx tsx reporters/check-run-reporter.ts open
 
+      # Ubuntu runners already carry Chrome's system libraries, so usually only the browser is downloaded
+      # (seconds). The launch proves it works; only if it cannot start are the system packages installed
+      # (apt, which took up to 4 minutes in measured runs). A browser that cannot start must never reach
+      # the checks, where it would look like a rule violation.
       - name: Install the browser
-        run: npx playwright install --with-deps chromium
+        run: |
+          npx playwright install chromium
+          if ! node -e "require('@playwright/test').chromium.launch().then(browser => browser.close())"; then
+            echo "Browser libraries are missing; installing them (slower)."
+            npx playwright install-deps chromium
+            node -e "require('@playwright/test').chromium.launch().then(browser => browser.close())"
+          fi
 
       - name: Report the stage (starting VendorPay)
         env:
