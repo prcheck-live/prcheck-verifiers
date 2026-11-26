@@ -18,6 +18,10 @@
  * Needs GH_TOKEN (the job's token, `checks: write`) plus GITHUB_API_URL, GITHUB_REPOSITORY and
  * GITHUB_SHA (set by GitHub Actions). Outside that workflow (no QIVVERA_CHECK_RUN_ID) the reporter does
  * nothing, so a local `npm run verify` behaves exactly as before.
+ *
+ * stage, finish and fail try a check-run update up to 4 times (after 2, 5 and 10 s) when GitHub has a
+ * temporary failure. open is sent once: repeating it could create a second check run.
+ * Tests: npm run test:reporters
  */
 import type { FullConfig, Reporter, Suite, TestCase, TestResult } from '@playwright/test/reporter';
 import { createHash } from 'crypto';
@@ -61,18 +65,54 @@ function load(): Progress {
   };
 }
 
-async function github(method: 'POST' | 'PATCH', path: string, body: unknown): Promise<{ id: number }> {
+/**
+ * Waits before each new attempt at a check-run update from a workflow step (stage, finish, fail).
+ * GitHub sometimes answers 5xx or drops a connection for a few seconds; one such answer used to end
+ * a finished assessment as "No result". A PATCH replaces the whole output, so sending it again is safe.
+ */
+const RETRY_DELAYS_MS: readonly number[] = (process.env.QIVVERA_GITHUB_RETRY_DELAYS_MS ?? '2000,5000,10000')
+  .split(',').map(Number).filter((ms) => Number.isFinite(ms) && ms >= 0);
+
+class GitHubAnswer extends Error {
+  constructor(message: string, readonly temporary: boolean) {
+    super(message);
+  }
+}
+
+/** Server trouble, timeouts and rate limits pass; anything else (401, 404, 422…) would fail again. */
+function temporary(status: number, text: string): boolean {
+  return status >= 500 || status === 408 || status === 429 || (status === 403 && /rate limit/i.test(text));
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Sends one request; with retry delays, tries again after a temporary failure or a dropped connection. */
+async function github(method: 'POST' | 'PATCH', path: string, body: unknown, retryDelays: readonly number[] = []): Promise<{ id: number }> {
   const url = `${required('GITHUB_API_URL')}/repos/${required('GITHUB_REPOSITORY')}${path}`;
-  const response = await fetch(url, {
-    method, redirect: 'error', body: JSON.stringify(body),
-    headers: {
-      Authorization: `Bearer ${required('GH_TOKEN')}`, Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json',
-    },
-  });
-  // The response body never contains the token; it is safe to show in the workflow log.
-  if (!response.ok) throw new Error(`GitHub ${method} ${path} answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
-  return (await response.json()) as { id: number };
+  const token = required('GH_TOKEN');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method, redirect: 'error', body: JSON.stringify(body),
+        headers: {
+          Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json',
+        },
+      });
+      if (!response.ok) {
+        // The response body never contains the token; it is safe to show in the workflow log.
+        const text = (await response.text()).slice(0, 300);
+        throw new GitHubAnswer(`GitHub ${method} ${path} answered ${response.status}: ${text}`, temporary(response.status, text));
+      }
+      return (await response.json()) as { id: number };
+    } catch (error) {
+      // A thrown fetch (connection dropped, DNS, reset) is temporary too.
+      const again = !(error instanceof GitHubAnswer) || error.temporary;
+      if (!again || attempt >= retryDelays.length) throw error;
+      console.warn(`${(error as Error).message} — trying again in ${retryDelays[attempt] / 1000} s (attempt ${attempt + 2} of ${retryDelays.length + 1})`);
+      await sleep(retryDelays[attempt]);
+    }
+  }
 }
 
 function output(p: Progress) {
@@ -82,13 +122,17 @@ function output(p: Progress) {
   return { title: `Qivvera checks ${done}/${total} · ${p.stage}`, summary: p.message, text };
 }
 
-/** Saves the state for the next command, then replaces the check run's output with it. */
-async function publish(p: Progress, completion?: { conclusion: 'success' | 'failure' }) {
+/**
+ * Saves the state for the next command, then replaces the check run's output with it.
+ * Workflow steps (stage, finish, fail) try again after a temporary GitHub failure; the per-check
+ * progress updates from Playwright do not, because a missed one is harmless and must not hold up the checks.
+ */
+async function publish(p: Progress, completion?: { conclusion: 'success' | 'failure' }, retryDelays: readonly number[] = RETRY_DELAYS_MS) {
   writeFileSync(stateFile(), JSON.stringify(p));
   await github('PATCH', `/check-runs/${required('QIVVERA_CHECK_RUN_ID')}`, {
     output: output(p),
     ...(completion ? { status: 'completed', conclusion: completion.conclusion, completed_at: new Date().toISOString() } : { status: 'in_progress' }),
-  });
+  }, retryDelays);
 }
 
 /** Totals from Playwright's JSON report of the team's own tests; null if they could not run. */
@@ -144,7 +188,7 @@ export default class CheckRunReporter implements Reporter {
   private send() {
     const snapshot = structuredClone(this.progress!);
     this.queue = this.queue
-      .then(() => publish(snapshot))
+      .then(() => publish(snapshot, undefined, []))
       .catch((error: Error) => console.warn(`Qivvera progress update failed: ${error.message}`));
   }
 

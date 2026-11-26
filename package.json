@@ -6,7 +6,8 @@
   "scripts": {
     "verify": "playwright test",
     "summarize": "tsx scripts/summarize.ts",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "test:reporters": "tsx --test reporters/check-run-reporter.test.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
