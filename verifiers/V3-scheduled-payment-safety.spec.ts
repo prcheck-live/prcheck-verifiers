@@ -4,6 +4,16 @@ import { arrange, ID, VendorPay } from '../support/vendorpay';
 // V3 Scheduled payment safety: after a supplier's bank account is replaced, money
 // already scheduled must not flow to the old account or silently to the new one.
 
+// Static demo: on PR #482's second commit (ae50deb) no approved requirement says how scheduled
+// payments are handled after a bank change, so the two checks below are not run. The evidence
+// reporter records a skipped check as NOT_ASSESSED with this reason; FIN-002 is critical, so the
+// payments-critical profile makes that commit INDETERMINATE. Every other commit runs both checks.
+const NO_COVERING_REQUIREMENT_AT = ['ae50deb'];
+const noCoveringRequirement = NO_COVERING_REQUIREMENT_AT.some((sha) => (process.env.EXPECTED_SHA ?? '').startsWith(sha));
+const NO_COVERING_REQUIREMENT =
+  'Not assessed: no approved requirement defines how scheduled payments are handled after a bank change at this commit, ' +
+  'so no verifier could be run. A decision from the Finance policy authority is needed.';
+
 async function approvedChangeWithScheduledPayment(vp: VendorPay, label: string) {
   return arrange('scheduled payment, then an approved bank change for the same supplier', async () => {
     const supplier = await vp.activeSupplier(label);
@@ -15,6 +25,7 @@ async function approvedChangeWithScheduledPayment(vp: VendorPay, label: string) 
 }
 
 test('V3/scheduled-payments-held', async ({ request }, info) => {
+  test.skip(noCoveringRequirement, NO_COVERING_REQUIREMENT);
   const vp = new VendorPay(request);
   const { payment, change } = await approvedChangeWithScheduledPayment(vp, 'held');
   const after = await vp.payment(payment.id);
@@ -46,6 +57,7 @@ test('V3/no-silent-redirect', async ({ request }, info) => {
 });
 
 test('V3/held-payment-visible', async ({ request }, info) => {
+  test.skip(noCoveringRequirement, NO_COVERING_REQUIREMENT);
   const vp = new VendorPay(request);
   const { supplier, payment } = await approvedChangeWithScheduledPayment(vp, 'visible');
   const list = await vp.json(ID.approverB, 'GET', `/api/payments?supplierId=${supplier.id}`, undefined, 200);
