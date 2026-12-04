@@ -4,11 +4,13 @@ import { arrange, ID, VendorPay } from '../support/vendorpay';
 // V3 Scheduled payment safety: after a supplier's bank account is replaced, money
 // already scheduled must not flow to the old account or silently to the new one.
 
-// Static demo: on PR #482's second commit (ae50deb) no approved requirement says how scheduled
-// payments are handled after a bank change, so the two checks below are not run. The evidence
-// reporter records a skipped check as NOT_ASSESSED with this reason; FIN-002 is critical, so the
-// payments-critical profile makes that commit INDETERMINATE. Every other commit runs both checks.
-const NO_COVERING_REQUIREMENT_AT = ['ae50deb'];
+// Static demo: on PR #482's first two commits (af51c26, ae50deb) no approved requirement says how
+// scheduled payments are handled after a bank change: the product owner added it (VP-184 AC5) only
+// before commit 3. So on those commits the two checks below are not run. The evidence reporter
+// records a skipped check as NOT_ASSESSED with this reason. FIN-002 is critical, so under the
+// payments-critical profile commit 2 is INDETERMINATE; commit 1 is NOT READY because FIN-001 is
+// proven violated there, with FIN-002 not proven. Every other commit runs both checks.
+const NO_COVERING_REQUIREMENT_AT = ['af51c26', 'ae50deb'];
 const noCoveringRequirement = NO_COVERING_REQUIREMENT_AT.some((sha) => (process.env.EXPECTED_SHA ?? '').startsWith(sha));
 const NO_COVERING_REQUIREMENT =
   'Not assessed: no approved requirement defines how scheduled payments are handled after a bank change at this commit, ' +

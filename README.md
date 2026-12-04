@@ -69,14 +69,14 @@ scripts/demo-matrix.sh ../vendorpay-app ../vendorpay-policies main af51c26 ae50d
 |---|---|---|---|
 | Team tests (theirs) | 25/25 pass | 26/26 pass | 29/29 pass |
 | FIN-001.1 requester cannot approve | **VIOLATED** | SUPPORTED | SUPPORTED |
-| FIN-002.1 scheduled payments held | **VIOLATED** | **NOT ASSESSED** | SUPPORTED |
-| FIN-002.3 held payment visible | **VIOLATED** | **NOT ASSESSED** | SUPPORTED |
+| FIN-002.1 scheduled payments held | **NOT ASSESSED** | **NOT ASSESSED** | SUPPORTED |
+| FIN-002.3 held payment visible | **NOT ASSESSED** | **NOT ASSESSED** | SUPPORTED |
 | Other 11 obligations | SUPPORTED | SUPPORTED | SUPPORTED |
 | Disposition | **NOT READY** | **INDETERMINATE** | **READY** |
 
 The reports from that run are in `docs/results/`.
 
-Commit 2 is INDETERMINATE by design: for `ae50deb` the two V3 checks behind FIN-002.1 and FIN-002.3 are skipped with the reason "no approved requirement defines how scheduled payments are handled after a bank change" (see `verifiers/V3-scheduled-payment-safety.spec.ts`). A skipped check is NOT_ASSESSED, and NOT_ASSESSED on a critical policy is INDETERMINATE under the `payments-critical` profile. The reports in `docs/results/` predate this and still show commit 2 as NOT READY.
+FIN-002 is NOT ASSESSED on commits 1 and 2 by design: for `af51c26` and `ae50deb` the two V3 checks behind FIN-002.1 and FIN-002.3 are skipped with the reason "no approved requirement defines how scheduled payments are handled after a bank change" (see `verifiers/V3-scheduled-payment-safety.spec.ts`); the product owner added that requirement (VP-184 AC5) before commit 3. A skipped check is NOT_ASSESSED. Qivvera decides a proven violation first, so commit 1 is NOT READY (FIN-001 violated, FIN-002 not proven) and commit 2, with nothing violated, is INDETERMINATE because NOT_ASSESSED on a critical policy is never ready. The reports in `docs/results/` predate this and still show VIOLATED for FIN-002 on commits 1 and 2.
 
 V1 also proved itself during development. A leftover server was still running commit 1 while commits 2 and 3 were being "verified". V1 caught it, all other evidence was discarded, and both runs came out INDETERMINATE instead of a false READY.
 
