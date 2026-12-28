@@ -1,0 +1,186 @@
+# Started by Qivvera (workflow_dispatch only) to run the tests that one approved plan names, against one VendorPay commit.
+#
+# Two jobs, so that the only token that can write is never on the machine that runs the tests:
+#   1. run-tests: starts that exact commit of VendorPay with a throwaway database, checks that the asked tests are the tests
+#      Playwright would run, runs them one at a time, and hands over plain facts. It has no token that can write.
+#   2. publish: runs no test and none of the application's code. It writes the facts into one check run in THIS repository,
+#      which Qivvera reads through the GitHub API. Nothing is written to vendorpay-app.
+#
+# "Re-run" on GitHub does nothing on purpose: a second result under the same run could hide the first. Start a new run in
+# Qivvera instead.
+#
+# Known limit: the commit under test shares the machine with the tests, as in qivvera-pr-assessment.yml. Isolate it before
+# testing untrusted customer code.
+name: Qivvera verification
+run-name: qivvera verification ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Qivvera run id
+        required: true
+      app_sha:
+        description: VendorPay commit to test (full 40-character commit)
+        required: true
+      automation_sha:
+        description: The commit of this repository that the plan was made for
+        required: true
+      tests:
+        description: 'The tests to run, as JSON: [{"path": "...", "line": 1}]'
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # Inputs reach the scripts only through the environment, never pasted into a command.
+  QIVVERA_RUN_ID: ${{ inputs.run_id }}
+  QIVVERA_OUT: ${{ github.workspace }}/qivvera-out
+
+jobs:
+  run-tests:
+    name: Run the tests
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vendorpay
+          POSTGRES_PASSWORD: vendorpay
+          POSTGRES_DB: vendorpay
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vendorpay" --health-interval 5s --health-retries 10
+    env:
+      QIVVERA_APP_SHA: ${{ inputs.app_sha }}
+      QIVVERA_AUTOMATION_SHA: ${{ inputs.automation_sha }}
+      QIVVERA_TESTS: ${{ inputs.tests }}
+      QIVVERA_VERSION_URL: http://localhost:3000/version
+      BASE_URL: http://localhost:3000
+      LOG_PATH: ${{ github.workspace }}/vendorpay-app.log
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check what Qivvera sent
+        run: |
+          node qivvera/tests.mjs inputs
+          echo "EXPECTED_SHA=${QIVVERA_APP_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Install the tests
+        id: install
+        run: npm ci
+
+      # Before the application is built, so that a wrong list is reported within a minute.
+      - name: Check that the asked tests are the tests that would run
+        run: node qivvera/tests.mjs check
+
+      # A browser that cannot start must never reach the tests, where it would look like a failure of the application.
+      - name: Install the browser
+        id: browser
+        run: |
+          npx playwright install chromium
+          if ! node -e "require('@playwright/test').chromium.launch().then(browser => browser.close())"; then
+            npx playwright install-deps chromium
+            node -e "require('@playwright/test').chromium.launch().then(browser => browser.close())"
+          fi
+
+      - name: Check out VendorPay at the commit under test
+        id: checkout-app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/vendorpay-app
+          ref: ${{ inputs.app_sha }}
+          path: vendorpay-app
+          persist-credentials: false
+
+      - name: Start VendorPay at the commit under test
+        id: app
+        working-directory: vendorpay-app
+        env:
+          # The throwaway database above; it is gone when the job ends.
+          DATABASE_URL: postgres://vendorpay:vendorpay@localhost:5432/vendorpay
+        run: |
+          npm ci
+          npm run build
+          npm run db:migrate
+          npm run db:seed
+          GIT_SHA="$EXPECTED_SHA" APP_ENV=qe PORT=3000 LOG_FILE="$LOG_PATH" nohup node dist/server.js > "$GITHUB_WORKSPACE/vendorpay-stdout.log" 2>&1 &
+          for _ in $(seq 1 60); do curl -fs "$BASE_URL/health" > /dev/null && break; sleep 1; done
+          curl -fsS "$BASE_URL/version"
+
+      - name: Run the tests
+        run: node qivvera/tests.mjs run
+
+      - name: Say what went wrong
+        if: failure()
+        env:
+          REASON: >-
+            ${{ steps.install.outcome == 'failure' && 'The tests could not be installed (npm ci).'
+            || steps.browser.outcome == 'failure' && 'The browser for the tests could not be installed.'
+            || steps.checkout-app.outcome == 'failure' && 'The application could not be checked out at this commit.'
+            || steps.app.outcome == 'failure' && 'The application did not build or start at this commit.'
+            || 'The test job stopped before the tests ran.' }}
+        run: node qivvera/tests.mjs problem "$REASON"
+
+      - name: Hand over the facts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qivvera-facts
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            qivvera-out/facts.json
+            qivvera-out/problem.json
+
+      - name: Keep the logs for people
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qivvera-logs
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            vendorpay-stdout.log
+            vendorpay-app.log
+
+  publish:
+    name: Publish the results
+    needs: run-tests
+    # Also after a failed or cancelled first job, so that a broken run is reported as broken.
+    if: always() && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Nothing to download when the first job ended early; publish.mjs reports that.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: qivvera-facts
+          path: qivvera-out
+
+      - name: Write the check run that Qivvera reads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QIVVERA_TESTS_RESULT: ${{ needs.run-tests.result }}
+        run: node qivvera/publish.mjs
